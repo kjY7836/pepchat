@@ -13,26 +13,27 @@ from statistics import mean
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
 from nltk.tokenize import word_tokenize
 from rouge_score import rouge_scorer
+from bert_score import score as bert_score_score
 from peft import PeftModel
 from transformers import LlamaForCausalLM, LlamaTokenizer, AutoModelForCausalLM, AutoTokenizer
 
-# Paths
-BASE_MODEL_PATH = "/workspace/contrast/Llama-2-7b-chat-hf"
-LORA_ADAPTER_PATH = "/workspace/contrast/merge-model-pronew"
-GALACTICA_PATH = "/workspace/contrast/galactica-6.7b"
-TEST_DATA_PATH = "fc-test_modified.json"
+BASE_MODEL_PATH = "/workspace/vicuna1/contrast/Llama-2-7b-chat-hf"
+LORA_ADAPTER_PATH = "/workspace/vicuna1/contrast/model-newsplit"
+GALACTICA_PATH = "/workspace/vicuna1/contrast/galactica-6.7b"
+TEST_DATA_PATH = "test_function-prediction.json"
 
-# GPT Config
-GPT_API_KEY = "sk-qrE9NFZK2pAbdZfKONlXbZ69Vgk2WmOWENXdYMqW3kzndW3J"
+DEFAULT_SYSTEM_PROMPT = """You are a helpful, respectful and honest assistant. Always answer as helpfully as possible. If a question involves biological or chemical domain knowledge, provide professional and accurate analysis."""
+
+GPT_API_KEY = "sk-"
 GPT_API_URL = "https://api.chatanywhere.tech/v1/chat/completions"
 GPT_MODEL_NAME = "gpt-3.5-turbo"
 
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-BATCH_SIZE = 8
+BATCH_SIZE = 64
 CUTOFF_LEN = 512
 MAX_NEW_TOKENS = 128
 
-# NLTK Setup
+
 nltk_data_dir = os.path.expanduser("~/nltk_data")
 nltk.data.path.append(nltk_data_dir)
 try:
@@ -42,6 +43,28 @@ except LookupError:
 
 scorer = rouge_scorer.RougeScorer(['rougeL'], use_stemmer=True)
 smoother = SmoothingFunction().method4
+
+BERTSCORE_BATCH_SIZE = 64
+
+
+def compute_bertscore(all_records, device=None):
+    """对 all_records 中的 generated / expected 计算 BERTScore，返回 (avg_p, avg_r, avg_f1)。"""
+    cands = []
+    refs = []
+    for r in all_records:
+        gen = (r.get("generated") or "").strip()
+        ref = (r.get("expected") or "").strip()
+        if not gen:
+            gen = "."
+        if not ref:
+            ref = "."
+        cands.append(gen)
+        refs.append(ref)
+    if not cands:
+        return 0.0, 0.0, 0.0
+    dev = device if device else ("cuda" if torch.cuda.is_available() else "cpu")
+    P, R, F1 = bert_score_score(cands, refs, lang="en", verbose=True, batch_size=BERTSCORE_BATCH_SIZE, device=dev)
+    return P.mean().item(), R.mean().item(), F1.mean().item()
 
 
 def aggressive_cleanup():
@@ -113,16 +136,18 @@ def calculate_keyword_metrics(expected_text, generated_text, vocab):
     return f1
 
 def build_prompt(instruction, input_text):
-    sys_msg = "You are a protein biologist specializing in function prediction. Analyze the protein sequence and describe its predicted functions, biological processes, and cellular locations using standardized Gene Ontology (GO) terms."
-    if input_text.strip():
-        return f"{sys_msg}\nBelow is an instruction that describes a task, paired with an input that provides further context. Write a response.\n\n### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
+
+    if (input_text or "").strip():
+        user_content = f"{instruction}\n\nContext:\n{(input_text or '').strip()}"
     else:
-        return f"{sys_msg}\nBelow is an instruction that describes a task. Write a response.\n\n### Instruction:\n{instruction}\n\n### Response:"
+        user_content = instruction
+
+    return f"[INST] <<SYS>>\n{DEFAULT_SYSTEM_PROMPT}\n<</SYS>>\n\n{user_content} [/INST] "
 
 def clean_output(output_text, prompt_text=""):
     if prompt_text and output_text.startswith(prompt_text):
         output_text = output_text[len(prompt_text):]
-    stop_tokens = ["<eos>", "</s>", "###", "[PAD]"]
+    stop_tokens = ["<eos>", "</s>", "###", "[PAD]", "[/INST]"]
     for token in stop_tokens:
         if token in output_text: output_text = output_text.split(token)[0]
     return output_text.strip()
@@ -142,15 +167,15 @@ def evaluate_batch_logic(prompts, instructions, inputs, expecteds, vocab, infer_
         expected = expecteds[i]
         gen_clean = clean_output(gen_text, prompts[i]).replace("#", "").replace("##", "").strip()
         
-        # ROUGE-L
+
         try: r_score = scorer.score(expected, gen_clean)["rougeL"].fmeasure
         except: r_score = 0.0
         
-        # BLEU
+
         try: b_score = sentence_bleu([word_tokenize(expected)], word_tokenize(gen_clean), smoothing_function=smoother)
         except: b_score = 0.0
         
-        # F1 Only
+
         f1 = calculate_keyword_metrics(expected, gen_clean, vocab)
         
         batch_records.append({
@@ -175,13 +200,25 @@ def process_dataset(data, vocab, infer_fn, model_name, batch_size=BATCH_SIZE):
         batch_res = evaluate_batch_logic(prompts, instructions, inputs, expecteds, vocab, infer_fn)
         all_records.extend(batch_res)
         if (i + 1) % 5 == 0: print(f"Processed batch {i+1}/{total_batches}")
-    
-    # Only calculate averages for the retained metrics
+
     metric_keys = ["ROUGE-L", "BLEU", "F1"]
     avg_metrics = {k: [] for k in metric_keys}
     for rec in all_records:
         for k in metric_keys: avg_metrics[k].append(rec["metrics"][k])
     final_avgs = {k: np.mean(v) if v else 0.0 for k, v in avg_metrics.items()}
+
+    print(f"  Computing BERTScore for {model_name}...")
+    try:
+        bs_p, bs_r, bs_f1 = compute_bertscore(all_records, device=str(DEVICE))
+        final_avgs["BERTScore-P"] = bs_p
+        final_avgs["BERTScore-R"] = bs_r
+        final_avgs["BERTScore-F1"] = bs_f1
+    except Exception as e:
+        print(f"  BERTScore skipped (e.g. network unreachable or roberta-large not cached): {e}")
+        final_avgs["BERTScore-P"] = 0.0
+        final_avgs["BERTScore-R"] = 0.0
+        final_avgs["BERTScore-F1"] = 0.0
+
     save_results(model_name, all_records, final_avgs, time.time() - start_time)
     print(f"Completed {model_name}")
     for k, v in final_avgs.items(): print(f"  {k}: {v:.4f}")
@@ -192,8 +229,8 @@ def run_llama_lora(data, vocab):
     aggressive_cleanup()
     
     tokenizer = LlamaTokenizer.from_pretrained(BASE_MODEL_PATH)
-    tokenizer.pad_token_id = 0
-    tokenizer.padding_side = "left"
+    tokenizer.pad_token = tokenizer.eos_token 
+    tokenizer.padding_side = "left"             
     
     print("Loading Base Model...")
     base_model = LlamaForCausalLM.from_pretrained(
@@ -212,7 +249,12 @@ def run_llama_lora(data, vocab):
         inputs = tokenizer(batch_prompts, return_tensors="pt", padding=True, truncation=True, max_length=CUTOFF_LEN).to(DEVICE)
         with torch.no_grad():
             outputs = model.generate(
-                **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False, temperature=0.3, top_p=0.95, repetition_penalty=1.2
+                **inputs,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
+                repetition_penalty=1.2,
             )
         res = []
         for j, out in enumerate(outputs):
@@ -233,8 +275,8 @@ def run_llama_base(data, vocab):
     aggressive_cleanup()
     
     tokenizer = LlamaTokenizer.from_pretrained(BASE_MODEL_PATH)
-    tokenizer.pad_token_id = 0
-    tokenizer.padding_side = "left"
+    tokenizer.pad_token = tokenizer.eos_token  
+    tokenizer.padding_side = "left"             
     
     model = LlamaForCausalLM.from_pretrained(
         BASE_MODEL_PATH,
@@ -247,7 +289,11 @@ def run_llama_base(data, vocab):
         inputs = tokenizer(batch_prompts, return_tensors="pt", padding=True, truncation=True, max_length=CUTOFF_LEN).to(DEVICE)
         with torch.no_grad():
             outputs = model.generate(
-                **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False, temperature=0.3, top_p=0.95
+                **inputs,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+                eos_token_id=tokenizer.eos_token_id,
             )
         res = []
         for j, out in enumerate(outputs):
@@ -334,8 +380,9 @@ def main():
     vocab = build_vocab(full_data)
     print(f"Vocabulary Size: {len(vocab)}")
     
-    run_llama_base(full_data, vocab)
     run_llama_lora(full_data, vocab)
+    run_llama_base(full_data, vocab)
+    
     run_galactica(full_data, vocab)
     run_gpt(full_data, vocab)
     

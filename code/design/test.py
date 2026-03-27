@@ -10,16 +10,16 @@ from Bio.Align import PairwiseAligner, substitution_matrices
 from transformers import LlamaForCausalLM, LlamaTokenizer, AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
 
+
 os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
-# Paths
-BASE_MODEL_PATH = "/workspace/contrast/Llama-2-7b-chat-hf"
-LORA_ADAPTER_PATH = "/workspace/contrast/merge-model-pronew"
-GALACTICA_PATH = "/workspace/contrast/galactica-6.7b"
-TEST_DATA_PATH = "design-test.json"
 
-# GPT Config
-GPT_API_KEY = os.getenv("CHATANYWHERE_API_KEY", "sk-qrE9NFZK2pAbdZfKONlXbZ69Vgk2WmOWENXdYMqW3kzndW3J")
+BASE_MODEL_PATH = "/workspace/vicuna1/contrast/Llama-2-7b-chat-hf"
+LORA_ADAPTER_PATH = "/workspace/vicuna1/contrast/model-newsplit"
+GALACTICA_PATH = "/workspace/vicuna1/contrast/galactica-6.7b"
+TEST_DATA_PATH = "test_design.json"
+
+GPT_API_KEY = os.getenv("CHATANYWHERE_API_KEY", "sk-")
 GPT_API_URL = "https://api.chatanywhere.tech/v1/chat/completions"
 GPT_MODEL_NAME = "gpt-3.5-turbo"
 
@@ -28,6 +28,8 @@ DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 BATCH_SIZE = 32
 CUTOFF_LEN = 512
 MAX_NEW_TOKENS = 128
+
+DEFAULT_SYSTEM_PROMPT = """You are a helpful, respectful and honest assistant. Always answer as helpfully as possible. If a question involves biological or chemical domain knowledge, provide professional and accurate analysis."""
 
 
 if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
@@ -38,7 +40,6 @@ else:
     COMPUTE_DTYPE = torch.float16
 
 
-# 1. Simple Character Alignment (Global)
 simple_aligner = PairwiseAligner()
 simple_aligner.mode = "global"
 simple_aligner.match_score = 1
@@ -46,8 +47,6 @@ simple_aligner.mismatch_score = 0
 simple_aligner.open_gap_score = 0
 simple_aligner.extend_gap_score = 0
 
-# 2. BLOSUM80 Alignment (Short-Peptide Optimized)
-# Matches settings from or.py and others: open=-4, extend=-0.1
 blosum80 = substitution_matrices.load("BLOSUM80")
 blosum_aligner = PairwiseAligner()
 blosum_aligner.substitution_matrix = blosum80
@@ -65,12 +64,12 @@ def seq_similarity_simple(a: str, b: str) -> float:
 
 def seq_similarity_blosum(a: str, b: str) -> float:
     """BLOSUM80 global alignment with self-normalization and strict sanitization."""
+
     valid_aa = set("ACDEFGHIKLMNPQRSTVWY")
-   
+
     def sanitize(seq):
         if not seq: return ""
         return "".join([c for c in str(seq).upper() if c in valid_aa])
-
 
     a_clean = sanitize(a)
     b_clean = sanitize(b)
@@ -79,7 +78,7 @@ def seq_similarity_blosum(a: str, b: str) -> float:
     if not a_clean or not b_clean: return 0.0
     
     try:
-
+   
         score = blosum_aligner.score(a_clean, b_clean)
         
 
@@ -93,6 +92,7 @@ def seq_similarity_blosum(a: str, b: str) -> float:
         return max(0.0, min(sim, 1.0))
         
     except ValueError as e:
+
         print(f"[Warning] BLOSUM Alignment failed for input pair. Returning 0.0. Error: {e}")
         return 0.0
     except Exception as e:
@@ -100,19 +100,16 @@ def seq_similarity_blosum(a: str, b: str) -> float:
         return 0.0
 
 
-
 def aggressive_cleanup():
-    """Cleans up GPU memory."""
+
     print("Cleaning up GPU memory...")
     gc.collect()
     torch.cuda.empty_cache()
     time.sleep(5)
     print("GPU memory cleanup done.\n")
 
-def build_prompt(instruction, input_text):
-    """
-    Standardized prompt for all models (Reference: or.py)
-    """
+def build_plain_prompt(instruction, input_text):
+
     prefix = (
         "You are a protein design expert. "
         "Given the following protein characteristics, design a realistic amino acid sequence that satisfies all conditions. "
@@ -130,11 +127,15 @@ def build_prompt(instruction, input_text):
     else:
         return f"{prefix}\n### Instruction:\n{instruction}\n\n### Response:"
 
+
+def build_llama_prompt(instruction, input_text):
+
+    core = build_plain_prompt(instruction, input_text)
+    user_content = core
+    return f"[INST] <<SYS>>\n{DEFAULT_SYSTEM_PROMPT}\n<</SYS>>\n\n{user_content} [/INST] "
+
 def clean_sequence(text):
-    """
-    Extracts and cleans amino acid sequence.
-    Returns: (raw_extracted, filtered_cleaned)
-    """
+
     text = text.strip()
 
     if "### Response:" in text:
@@ -142,11 +143,12 @@ def clean_sequence(text):
 
     match = re.search(r"[ACDEFGHIKLMNPQRSTVWY]+", text.upper())
     raw_seq = match.group(0) if match else ""
+    
 
     filtered_seq = raw_seq
     if len(filtered_seq) > 100:
         filtered_seq = filtered_seq[:100]
- 
+
     filtered_seq = re.sub(r"(..)\1{2,}", r"\1\1", filtered_seq)
     filtered_seq = re.sub(r"(.)\1{4,}", r"\1\1", filtered_seq)
     
@@ -156,9 +158,9 @@ def calculate_batch_metrics(instructions, inputs, expected_outputs, generated_te
     results = []
     for i, gen_text in enumerate(generated_texts):
         expected = expected_outputs[i].strip()
- 
+
         raw_seq, filtered_seq = clean_sequence(gen_text)
- 
+
         sim_simple_raw = seq_similarity_simple(expected, raw_seq)
         sim_simple_filt = seq_similarity_simple(expected, filtered_seq)
         sim_blosum_raw = seq_similarity_blosum(expected, raw_seq)
@@ -183,7 +185,7 @@ def calculate_batch_metrics(instructions, inputs, expected_outputs, generated_te
 def save_model_results(model_name, records, total_time):
     filename_json = f"{model_name}_design_details.json"
     filename_txt = f"{model_name}_design_summary.txt"
-
+ 
     keys = ["simple_raw", "simple_filtered", "blosum_raw", "blosum_filtered"]
     totals = {k: [] for k in keys}
     for r in records:
@@ -232,7 +234,7 @@ def run_llama_base(data):
     
     for i in range(0, len(data), BATCH_SIZE):
         batch = data[i : i + BATCH_SIZE]
-        prompts = [build_prompt(item['instruction'], item['input']) for item in batch]
+        prompts = [build_llama_prompt(item['instruction'], item['input']) for item in batch]
         
         inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=CUTOFF_LEN).to(DEVICE)
         
@@ -240,9 +242,9 @@ def run_llama_base(data):
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=MAX_NEW_TOKENS,
-                do_sample=True,      # ENABLED SAMPLING
-                temperature=1.0,     # TEMP 1.0
-                top_k=50,            # Added top_k for stability with temp=1
+                do_sample=True,      
+                temperature=1.0,     
+                top_k=50,            
                 repetition_penalty=1.2
             )
             
@@ -251,7 +253,8 @@ def run_llama_base(data):
             input_len = len(inputs["input_ids"][j])
             decoded = tokenizer.decode(out[input_len:], skip_special_tokens=True)
             gen_texts.append(decoded)
-     
+            
+
             global_idx = i + j
             if global_idx < 2:
                 print(f"[DEBUG] {model_name} #{global_idx+1}: {decoded[:100]}...")
@@ -292,7 +295,7 @@ def run_galactica(data):
     
     for i in range(0, len(data), BATCH_SIZE):
         batch = data[i : i + BATCH_SIZE]
-        prompts = [build_prompt(item['instruction'], item['input']) for item in batch]
+        prompts = [build_plain_prompt(item['instruction'], item['input']) for item in batch]
         
         inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=CUTOFF_LEN).to(DEVICE)
         if 'token_type_ids' in inputs: del inputs['token_type_ids']
@@ -301,10 +304,10 @@ def run_galactica(data):
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=MAX_NEW_TOKENS,
-                do_sample=True,      # ENABLED SAMPLING
-                temperature=1.0,     # TEMP 1.0
+                do_sample=True,      
+                temperature=1.0,     
                 top_k=50,
-                repetition_penalty=1.1, # Matches ga.py slightly
+                repetition_penalty=1.1, 
                 pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=tokenizer.eos_token_id
             )
@@ -337,6 +340,7 @@ def run_llama_lora(data):
     aggressive_cleanup()
     
     tokenizer = LlamaTokenizer.from_pretrained(BASE_MODEL_PATH)
+
     tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
     
@@ -355,7 +359,7 @@ def run_llama_lora(data):
     
     for i in range(0, len(data), BATCH_SIZE):
         batch = data[i : i + BATCH_SIZE]
-        prompts = [build_prompt(item['instruction'], item['input']) for item in batch]
+        prompts = [build_llama_prompt(item['instruction'], item['input']) for item in batch]
         
         inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True, max_length=CUTOFF_LEN).to(DEVICE)
         
@@ -363,8 +367,8 @@ def run_llama_lora(data):
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=MAX_NEW_TOKENS,
-                do_sample=True,      # ENABLED SAMPLING
-                temperature=1.0,     # TEMP 1.0
+                do_sample=True,      
+                temperature=1.0,     
                 top_k=50,
                 repetition_penalty=1.2
             )
@@ -398,7 +402,7 @@ def run_gpt(data):
     all_records = []
     
     for i, item in enumerate(data):
-        prompt = build_prompt(item['instruction'], item['input'])
+        prompt = build_llama_prompt(item['instruction'], item['input'])
         
         payload = {
             "model": GPT_MODEL_NAME,
@@ -412,7 +416,7 @@ def run_gpt(data):
         
         gen_text = ""
         try:
-            time.sleep(1) # Rate limit friendly
+            time.sleep(1) 
             response = requests.post(GPT_API_URL, headers=headers, data=json.dumps(payload), timeout=60)
             resp_json = response.json()
             if "choices" in resp_json and resp_json["choices"]:
@@ -427,6 +431,7 @@ def run_gpt(data):
         if i < 2:
              print(f"[DEBUG] {model_name} #{i+1}: {gen_text[:100]}...")
 
+
         res = calculate_batch_metrics(
             [item['instruction']], 
             [item['input']], 
@@ -440,6 +445,7 @@ def run_gpt(data):
     save_model_results(model_name, all_records, time.time() - start_time)
 
 
+
 def main():
     print(f"Using Logical Device: {DEVICE}")
     print("(Mapped to Physical GPU 1 via CUDA_VISIBLE_DEVICES)")
@@ -450,14 +456,14 @@ def main():
         
     with open(TEST_DATA_PATH, "r", encoding="utf-8") as f:
         full_data = json.load(f)
+    
 
     target_data = [d for d in full_data if d.get("task", "design") == "design"]
     print(f"Total Design Samples: {len(target_data)}")
-    
-    # Order
+
+    run_llama_lora(target_data)
     run_llama_base(target_data)
     run_galactica(target_data)
-    run_llama_lora(target_data)
     run_gpt(target_data)
     
     print("\nAll evaluations completed successfully.")

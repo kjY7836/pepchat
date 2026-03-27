@@ -16,23 +16,25 @@ from Bio.Align import PairwiseAligner
 os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
 
-TEST_DATA_PATH = "test-new.json"
-BASE_MODEL_PATH = "/workspace/contrast/Llama-2-7b-chat-hf"
-GALACTICA_PATH = "/workspace/contrast/galactica-6.7b"
-LORA_ADAPTER_PATH = "/workspace/contrast/merge-model-pronew"
+TEST_DATA_PATH = "optimize_test_reduced.json"
 
-GPT_API_KEY = os.getenv("CHATANYWHERE_API_KEY", "sk-qrE9NFZK2pAbdZfKONlXbZ69Vgk2WmOWENXdYMqW3kzndW3J")
+BASE_MODEL_PATH = "/workspace/vicuna1/contrast/Llama-2-7b-chat-hf"
+GALACTICA_PATH = "/workspace/vicuna1/contrast/galactica-6.7b"
+LORA_ADAPTER_PATH = "/workspace/vicuna1/contrast/model-newsplit"
+
+GPT_API_KEY = os.getenv("CHATANYWHERE_API_KEY", "sk-")
 GPT_API_URL = os.getenv("CHATANYWHERE_API_URL", "https://api.chatanywhere.tech/v1/chat/completions")
 GPT_MODEL_NAME = "gpt-3.5-turbo"
 
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-BATCH_SIZE = 32
+BATCH_SIZE = 64
 CUTOFF_LEN = 512
 MAX_NEW_TOKENS = 128
 
+DEFAULT_SYSTEM_PROMPT = """You are a helpful, respectful and honest assistant. Always answer as helpfully as possible. If a question involves biological or chemical domain knowledge, provide professional and accurate analysis."""
+
 SIMILARITY_THRESHOLDS = [0.3, 0.5, 0.7]
 
-aligner = PairwiseAligner()
 aligner.mode = 'global'
 aligner.match_score = 1
 aligner.mismatch_score = 0
@@ -46,11 +48,12 @@ def calculate_identity(seq1, seq2):
     if max_len == 0: return 0.0
     return score / max_len
 
+class MetricTracker:
     def __init__(self):
 
         self.stats = defaultdict(lambda: {
             'total': 0,
-            'valid': 0,        
+            'valid': 0,         
             'base_success': 0,  
             0.3: 0, 
             0.5: 0, 
@@ -72,7 +75,7 @@ def calculate_identity(seq1, seq2):
 
     def get_summary(self):
         summary = {}
-   
+
         grand_total = sum(v['total'] for v in self.stats.values())
         grand_valid = sum(v['valid'] for v in self.stats.values())
         grand_base = sum(v['base_success'] for v in self.stats.values())
@@ -85,7 +88,7 @@ def calculate_identity(seq1, seq2):
             'threshold_rates': {t: grand_thresholds[t] / grand_total if grand_total > 0 else 0 for t in SIMILARITY_THRESHOLDS}
         }
 
-
+ 
         for key, val in self.stats.items():
             prop, direction = key
             total = val['total']
@@ -102,18 +105,22 @@ def calculate_identity(seq1, seq2):
 
 
 def build_prompt_standard(instruction, input_text):
-    """用于 Llama Base, LoRA 和 GPT"""
+
     prefix = (
         "Make sure the modified amino acid sequence is not identical to the input sequence, even if only one residue is changed."
         "When answering, first provide a specific amino acid sequence that is different from the original amino acid sequence.\n"
     )
-    return f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
+    core = f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
+
+    user_content = core
+    return f"[INST] <<SYS>>\n{DEFAULT_SYSTEM_PROMPT}\n<</SYS>>\n\n{user_content} [/INST] "
 
 def build_prompt_galactica(instruction, input_text):
-    """用于 Galactica (专属优化)"""
+
     prefix = ("You are a protein engineer. Modify the amino acid sequence to optimize "
               "the target property. First output a specific improved amino acid sequence.\n")
     return f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
+
 
 
 def cleanup():
@@ -132,7 +139,7 @@ def extract_sequence(text, input_seq):
     
     for seq in matches:
         clean_seq = seq.strip()
-   
+
         if clean_seq != input_seq:
             return clean_seq
     return ""
@@ -148,14 +155,16 @@ def extract_property_info(item):
             break
             
     direction = item.get("task", "")
-    if not direction:
+
+    if direction not in ("increase", "decrease"):
         if "increase" in text.lower() or "higher" in text.lower():
             direction = "increase"
         elif "decrease" in text.lower() or "lower" in text.lower():
             direction = "decrease"
         elif target_prop == "instability_index":
             direction = "decrease"
-    
+        else:
+            direction = ""
     return target_prop, direction
 
 def compute_prop(seq, target_property):
@@ -356,8 +365,8 @@ def run_llama_base(test_data):
     cleanup()
     print("Loading Llama Base...")
     tokenizer = LlamaTokenizer.from_pretrained(BASE_MODEL_PATH)
-    tokenizer.pad_token_id = 0
-    tokenizer.padding_side = "left"
+    tokenizer.pad_token = tokenizer.eos_token  
+    tokenizer.padding_side = "left"            
     
     model = LlamaForCausalLM.from_pretrained(
         BASE_MODEL_PATH,
@@ -369,11 +378,10 @@ def run_llama_base(test_data):
     return evaluate_local_model("Llama-Base", model, tokenizer, test_data, prompt_fn=build_prompt_standard)
 
 def run_llama_lora(test_data):
-    """顺序3: Llama LoRA (标准 Prompt)"""
     cleanup()
     print("Loading Llama LoRA...")
     tokenizer = LlamaTokenizer.from_pretrained(BASE_MODEL_PATH)
-    tokenizer.pad_token_id = 0
+    tokenizer.pad_token = tokenizer.eos_token 
     tokenizer.padding_side = "left"
     
     base_model = LlamaForCausalLM.from_pretrained(
@@ -388,6 +396,7 @@ def run_llama_lora(test_data):
     return evaluate_local_model("Llama-LoRA", model, tokenizer, test_data, prompt_fn=build_prompt_standard)
 
 
+
 def main():
     if not os.path.exists(TEST_DATA_PATH):
         print(f"Error: {TEST_DATA_PATH} not found.")
@@ -397,19 +406,19 @@ def main():
         test_data = json.load(f)
     print(f"Loaded {len(test_data)} samples.")
 
- 
-    
-    # 1. Galactica 
-    gal_stats = run_galactica(test_data)
 
-    # 2. Llama Base
+
+    lora_stats = run_llama_lora(test_data) 
+
+
+
     base_stats = run_llama_base(test_data)
 
-    # 3. Llama LoRA
-    lora_stats = run_llama_lora(test_data)
 
-    # 4. GPT-3.5
+    gal_stats = run_galactica(test_data)
+
     gpt_stats = evaluate_gpt(test_data)
+
 
     with open("final_comparison_all_tasks.txt", "w", encoding="utf-8") as f:
         f.write("========== FINAL COMPARISON ==========\n\n")

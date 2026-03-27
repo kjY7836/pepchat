@@ -1,6 +1,7 @@
 import os
 import sys
 
+
 os.environ["CUDA_VISIBLE_DEVICES"] = "1"
 
 import json
@@ -15,30 +16,31 @@ from collections import defaultdict
 from transformers import LlamaForCausalLM, LlamaTokenizer, AutoModelForCausalLM, AutoTokenizer
 from peft import PeftModel
 
-# Paths
-BASE_MODEL_LLAMA = "/workspace/contrast/Llama-2-7b-chat-hf"
-BASE_MODEL_GALACTICA = "/workspace/contrast/galactica-6.7b"
-LORA_MODEL_PATH_GEN = "/workspace/contrast/merge-model-pronew"   # LoRA for generation
-LORA_MODEL_PATH_QA = "/workspace/contrast/qa"                    # LoRA for QA
+BASE_MODEL_LLAMA = "/workspace/vicuna1/contrast/Llama-2-7b-chat-hf"
+BASE_MODEL_GALACTICA = "/workspace/vicuna1/contrast/galactica-6.7b"
+
+LORA_MODEL_PATH_GEN = "/workspace/vicuna1/contrast/model-newsplit"
+
+LORA_MODEL_PATH_QA = "/workspace/vicuna1/contrast/qa"
 CSV_FILE = "peptides_filtered.csv"
 DATA_FILE = "peptide_tasks-upmore-1000-modified.json"
 
-# GPT Config
+
 CHATANYWHERE_URL = "https://api.chatanywhere.tech/v1/chat/completions"
-CHATANYWHERE_KEY = "sk-qrE9NFZK2pAbdZfKONlXbZ69Vgk2WmOWENXdYMqW3kzndW3J"
+CHATANYWHERE_KEY = "sk-"
 CHATANYWHERE_MODEL = "gpt-3.5-turbo"
 
-# Parameters
+
 CUTOFF_LEN = 512
 DEVICE = torch.device("cuda:0") 
 
-# Output Directories
+
 OUTPUT_BASE_DIR = "./1027_merged"
 os.makedirs(OUTPUT_BASE_DIR, exist_ok=True)
 
 
 def aggressive_cleanup():
-    """Aggressively clean GPU memory to prevent OOM."""
+
     print("[INFO] Cleaning up GPU memory...")
     gc.collect()
     torch.cuda.empty_cache()
@@ -46,7 +48,7 @@ def aggressive_cleanup():
     print("[INFO] Cleanup done.")
 
 def normalize_answer(text: str):
-    """Normalize QA model output to yes/no."""
+
     if text is None:
         return ""
     text = text.lower().strip()
@@ -57,14 +59,11 @@ def normalize_answer(text: str):
     return ""
 
 def extract_sequence(text, input_seq):
-    """
-    Extract amino acid sequence with context filtering.
-    Removes property names and unrelated text before extraction.
-    """
+
     if not text:
         return ""
     
-    # Context Filtering: Remove common property names that interfere with extraction
+
     text_filtered = re.sub(r'\b(DPP-IV|DPP IV|DPP)\b', '', text, flags=re.IGNORECASE)
     text_filtered = re.sub(r'\bself[-\s]?assembl(ing|y)\b', '', text_filtered, flags=re.IGNORECASE)
     text_filtered = re.sub(r'\bantimicrobial\b', '', text_filtered, flags=re.IGNORECASE)
@@ -75,19 +74,19 @@ def extract_sequence(text, input_seq):
     text_filtered = re.sub(r'\btoxic\b', '', text_filtered, flags=re.IGNORECASE)
     text_filtered = re.sub(r'\bpeptide\b', '', text_filtered, flags=re.IGNORECASE)
     
-    # Extract sequence candidates
+
     matches = re.findall(r"Modified sequence:\s*([ACDEFGHIKLMNPQRSTVWY]+)", text_filtered)
     if not matches:
         matches = re.findall(r"[ACDEFGHIKLMNPQRSTVWY]{3,}", text_filtered)
     
     for seq in matches:
-        # Return the first one that isn't the input itself
+
         if seq != input_seq:
             return seq
     return ""
 
 def extract_property_and_label(instruction):
-    """Parse instruction to identify property, target label (0/1), and direction."""
+
     instr_lower = instruction.lower()
     
     if re.search(r"dpp[-\s]?iv", instr_lower):
@@ -122,7 +121,7 @@ def extract_property_and_label(instruction):
     return prop, label, direction
 
 def find_similar_sequences(df_peptides, input_seq, property_name, target_label, top_k=3):
-    """Find few-shot examples."""
+
     candidates = df_peptides[(df_peptides["property"] == property_name) &
                              (df_peptides["label"] == target_label)]
     if candidates.empty:
@@ -132,6 +131,7 @@ def find_similar_sequences(df_peptides, input_seq, property_name, target_label, 
     return [seq for seq, _ in scored[:top_k]]
 
 
+DEFAULT_SYSTEM_PROMPT = """You are a helpful, respectful and honest assistant. Always answer as helpfully as possible. If a question involves biological or chemical domain knowledge, provide professional and accurate analysis."""
 
 def build_prompt_gen(instruction, input_text, ref_seq=None):
     prefix = ("You are a protein engineer. Modify the amino acid sequence to optimize "
@@ -142,14 +142,26 @@ def build_prompt_gen(instruction, input_text, ref_seq=None):
     else:
         return f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
 
+def build_prompt_gen_llama(instruction, input_text, ref_seq=None):
+
+    prefix = ("You are a protein engineer. Modify the amino acid sequence to optimize "
+              "the target property. First output a specific improved amino acid sequence.\n")
+    if ref_seq:
+        user_content = (f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n"
+                        f"Here is an example peptide with the target property: {ref_seq}\n\n### Response:")
+    else:
+        user_content = f"{prefix}### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:"
+    return f"[INST] <<SYS>>\n{DEFAULT_SYSTEM_PROMPT}\n<</SYS>>\n\n{user_content} [/INST] "
+
 def build_prompt_qa(property_name, seq):
-    prefix = "You are a protein property predictor. Answer strictly Yes or No.\n"
-    return f"{prefix}### Question:\nIs the following amino acid sequence a {property_name}?\n\n### Sequence:\n{seq}\n\n### Response:"
+ 
+    user_content = f"### Question:\nIs the following amino acid sequence a {property_name}?\n\n### Sequence:\n{seq}\n\n### Response:"
+    return f"[INST] <<SYS>>\n{DEFAULT_SYSTEM_PROMPT}\n<</SYS>>\n\n{user_content} [/INST] "
 
 
 
 def local_infer(model, tokenizer, prompts, max_new_tokens=128):
-    """Generic inference for local models."""
+
     gen_kwargs = {
         "max_new_tokens": max_new_tokens,
         "pad_token_id": tokenizer.pad_token_id,
@@ -171,7 +183,6 @@ def local_infer(model, tokenizer, prompts, max_new_tokens=128):
     return gen_texts
 
 def gpt_infer(prompt, retries=3):
-    """API inference for ChatAnywhere."""
     payload = {
         "model": CHATANYWHERE_MODEL,
         "messages": [
@@ -195,14 +206,10 @@ def gpt_infer(prompt, retries=3):
     return ""
 
 
+def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_func, prompt_gen_fn=None):
 
-def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_func):
-    """
-    Main Logic Loop.
-    Logic Update:
-    - If model_name == "LoRA": max_rounds = 3 (Retry enabled)
-    - If model_name != "LoRA": max_rounds = 1 (One-shot only)
-    """
+    if prompt_gen_fn is None:
+        prompt_gen_fn = build_prompt_gen
     print(f"\n[INFO] Starting evaluation for: {model_name}")
     output_dir = os.path.join(OUTPUT_BASE_DIR, sub_dir)
     os.makedirs(output_dir, exist_ok=True)
@@ -210,7 +217,6 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
     save_file = os.path.join(output_dir, "ret-merged.jsonl")
     stats_file = os.path.join(output_dir, "success_stats.json")
     sim_stats_file = os.path.join(output_dir, "similarity_success_stats.json")
-
 
     if model_name == "LoRA":
         max_rounds = 3
@@ -224,10 +230,11 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
     success_first = 0
     similarity_scores = []
     
-    # Stats containers
+
     property_stats = defaultdict(lambda: {"success_first": 0, "success_total": 0, "total": 0, "similarities": []})
     
     similarity_ranges = ["30%+", "50%+", "75%+"]
+
     sim_stats = defaultdict(
         lambda: defaultdict(
             lambda: {"total_samples": 0, "success_in_ranges": {r: 0 for r in similarity_ranges}}
@@ -244,7 +251,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
         if prop is None: prop = "Unknown"
         if direction is None: direction = "Unknown"
 
-        # Find n-shot references
+
         ref_candidates = find_similar_sequences(df_peptides, input_seq, prop, target_label, top_k=3)
         
         gen_seq = ""
@@ -252,13 +259,12 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
         success = False
         attempt_used = 0
         final_ref_seq = None
-        
-        # --- Retry Loop (Controlled by max_rounds) ---
+
         for attempt in range(max_rounds):
             ref_seq = ref_candidates[attempt] if attempt < len(ref_candidates) else None
             
-            # 1. Generate
-            prompt_gen = build_prompt_gen(instruction, input_seq, ref_seq)
+
+            prompt_gen = prompt_gen_fn(instruction, input_seq, ref_seq)
             gen_text = gen_func(prompt_gen) # Call abstract generator
             current_gen_seq = extract_sequence(gen_text, input_seq)
             
@@ -270,7 +276,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
             
             gen_seq = current_gen_seq
             
-            # 2. QA Validate
+
             prompt_qa = build_prompt_qa(prop, gen_seq)
             qa_text = qa_func(prompt_qa) # Call abstract QA
             qa_norm = normalize_answer(qa_text)
@@ -289,7 +295,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
             if not first_gen_seq and gen_seq:
                 first_gen_seq = gen_seq
         
-        # --- Statistics ---
+
         sim_score = None
         if first_gen_seq:
             sim_score = SequenceMatcher(None, input_seq, first_gen_seq).ratio()
@@ -300,15 +306,14 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
             if attempt_used == 1:
                 success_first += 1
         
-        # Update Property Stats
+
         property_stats[prop]["total"] += 1
         property_stats[prop]["similarities"].append(sim_score)
         if success:
             property_stats[prop]["success_total"] += 1
             if attempt_used == 1:
                 property_stats[prop]["success_first"] += 1
-        
-        # Update Similarity Group Stats
+
         sim_stats[prop][direction]["total_samples"] += 1
         if success and attempt_used == 1 and sim_score is not None:
             if sim_score >= 0.75:
@@ -318,7 +323,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
             if sim_score >= 0.3:
                 sim_stats[prop][direction]["success_in_ranges"]["30%+"] += 1
         
-        # Save Result
+
         result_record = {
             "instruction": instruction,
             "input": input_seq,
@@ -336,7 +341,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
         if idx % 50 == 0:
             print(f"[{model_name}] Processed {idx}/{len(data)} - Success: {success_total}")
 
-    # --- Save Summary ---
+
     total_tasks = len(data)
     avg_sim = sum([s for s in similarity_scores if s]) / len([s for s in similarity_scores if s]) if similarity_scores else 0
     
@@ -381,6 +386,7 @@ def run_evaluation_loop(model_name, sub_dir, data, df_peptides, gen_func, qa_fun
 
 
 
+
 def main():
     print(f"[INFO] Using Device: {DEVICE}")
     print("[INFO] (This is mapped to Physical GPU 1)")
@@ -390,7 +396,6 @@ def main():
         data = json.load(f)
     df_peptides = pd.read_csv(CSV_FILE)
 
-    # STAGE 1: LoRA Model (3 Rounds)
 
     print("\n" + "="*40)
     print("   STAGE 1: LoRA Model (Our Model)")
@@ -399,21 +404,19 @@ def main():
 
     try:
         print("[INFO] Loading Shared Base Model (Llama-2-7b)...")
-        # Load ONE base model
         tokenizer_shared = LlamaTokenizer.from_pretrained(BASE_MODEL_LLAMA)
-        tokenizer_shared.pad_token_id = 0
-        tokenizer_shared.padding_side = "left"
+        tokenizer_shared.pad_token = tokenizer_shared.eos_token  
+        tokenizer_shared.padding_side = "left"  
         
         model_shared = LlamaForCausalLM.from_pretrained(
             BASE_MODEL_LLAMA, torch_dtype=torch.float16, device_map={"": DEVICE}
         )
 
-        print("[INFO] Loading 'gen' adapter...")
+        print("[INFO] Loading 'gen' adapter (model-newsplit)...")
         model_shared = PeftModel.from_pretrained(
             model_shared, LORA_MODEL_PATH_GEN, adapter_name="gen"
         )
-        
-        print("[INFO] Loading 'qa' adapter...")
+        print("[INFO] Loading 'qa' adapter (/workspace/vicuna1/contrast/qa)...")
         model_shared.load_adapter(LORA_MODEL_PATH_QA, adapter_name="qa")
         
         model_shared.eval()
@@ -427,7 +430,7 @@ def main():
             model_shared.set_adapter("qa")
             return local_infer(model_shared, tokenizer_shared, [prompt], max_new_tokens=16)[0]
 
-        run_evaluation_loop("LoRA", "lora", data, df_peptides, lora_gen, lora_qa)
+        run_evaluation_loop("LoRA", "lora", data, df_peptides, lora_gen, lora_qa, prompt_gen_fn=build_prompt_gen_llama)
         
         del model_shared, tokenizer_shared
         aggressive_cleanup()
@@ -437,8 +440,6 @@ def main():
         aggressive_cleanup()
 
 
-    # STAGE 2:Base Model (1 Round)
-
     print("\n" + "="*40)
     print("   STAGE 2: Original (Base) Model")
     print("="*40)
@@ -446,15 +447,14 @@ def main():
     try:
         print("[INFO] Loading Shared Base Model...")
         tokenizer_shared = LlamaTokenizer.from_pretrained(BASE_MODEL_LLAMA)
-        tokenizer_shared.pad_token_id = 0
+        tokenizer_shared.pad_token = tokenizer_shared.eos_token
         tokenizer_shared.padding_side = "left"
         
         model_shared = LlamaForCausalLM.from_pretrained(
             BASE_MODEL_LLAMA, torch_dtype=torch.float16, device_map={"": DEVICE}
         )
 
-        # Only load QA adapter. For generation, we disable adapter.
-        print("[INFO] Loading 'qa' adapter...")
+        print("[INFO] Loading 'qa' adapter (/workspace/contrast/qa)...")
         model_shared = PeftModel.from_pretrained(
             model_shared, LORA_MODEL_PATH_QA, adapter_name="qa"
         )
@@ -462,7 +462,7 @@ def main():
         model_shared.config.use_cache = False
 
         def or_gen(prompt):
-            # Disable adapter to use Base Model weights
+
             with model_shared.disable_adapter():
                 return local_infer(model_shared, tokenizer_shared, [prompt])[0]
         
@@ -470,7 +470,7 @@ def main():
             model_shared.set_adapter("qa")
             return local_infer(model_shared, tokenizer_shared, [prompt], max_new_tokens=16)[0]
 
-        run_evaluation_loop("Original", "or", data, df_peptides, or_gen, or_qa)
+        run_evaluation_loop("Original", "or", data, df_peptides, or_gen, or_qa, prompt_gen_fn=build_prompt_gen_llama)
 
         del model_shared, tokenizer_shared
         aggressive_cleanup()
@@ -479,15 +479,13 @@ def main():
         print(f"[ERROR] Stage 2 failed: {e}")
         aggressive_cleanup()
 
-  
-    # STAGE 3: Galactica (1 Round)
 
     print("\n" + "="*40)
     print("   STAGE 3: Galactica")
     print("="*40)
 
     try:
-        # Load Galactica
+
         print("[INFO] Loading Galactica...")
         tokenizer_ga = AutoTokenizer.from_pretrained(BASE_MODEL_GALACTICA)
         if tokenizer_ga.pad_token is None:
@@ -500,7 +498,7 @@ def main():
         model_ga.resize_token_embeddings(len(tokenizer_ga))
         model_ga.eval()
 
-        # Load QA
+
         print("[INFO] Loading QA Model for Discriminator...")
         base_qa = LlamaForCausalLM.from_pretrained(
             BASE_MODEL_LLAMA, torch_dtype=torch.float16, device_map={"": DEVICE}
@@ -509,7 +507,7 @@ def main():
         model_qa.eval()
         model_qa.config.use_cache = False
         tokenizer_qa = LlamaTokenizer.from_pretrained(BASE_MODEL_LLAMA)
-        tokenizer_qa.pad_token_id = 0
+        tokenizer_qa.pad_token = tokenizer_qa.eos_token
         tokenizer_qa.padding_side = "left"
 
         def ga_gen(prompt):
@@ -523,7 +521,7 @@ def main():
         def ga_qa(prompt):
             return local_infer(model_qa, tokenizer_qa, [prompt], max_new_tokens=16)[0]
 
-        run_evaluation_loop("Galactica", "ga", data, df_peptides, ga_gen, ga_qa)
+        run_evaluation_loop("Galactica", "ga", data, df_peptides, ga_gen, ga_qa, prompt_gen_fn=build_prompt_gen)
 
         del model_ga, tokenizer_ga, model_qa, tokenizer_qa, base_qa
         aggressive_cleanup()
@@ -532,13 +530,13 @@ def main():
         print(f"[ERROR] Stage 3 failed: {e}")
         aggressive_cleanup()
 
-    # STAGE 4: GPT-3.5 (1 Round)
+
     print("\n" + "="*40)
     print("   STAGE 4: GPT-3.5")
     print("="*40)
 
     try:
-        # Only need QA model loaded locally
+
         print("[INFO] Loading QA Model for Discriminator...")
         base_qa = LlamaForCausalLM.from_pretrained(
             BASE_MODEL_LLAMA, torch_dtype=torch.float16, device_map={"": DEVICE}
@@ -547,13 +545,13 @@ def main():
         model_qa.eval()
         model_qa.config.use_cache = False
         tokenizer_qa = LlamaTokenizer.from_pretrained(BASE_MODEL_LLAMA)
-        tokenizer_qa.pad_token_id = 0
+        tokenizer_qa.pad_token = tokenizer_qa.eos_token
         tokenizer_qa.padding_side = "left"
 
         def gpt_qa_func(prompt):
             return local_infer(model_qa, tokenizer_qa, [prompt], max_new_tokens=16)[0]
 
-        run_evaluation_loop("GPT-3.5", "gpt", data, df_peptides, gpt_infer, gpt_qa_func)
+        run_evaluation_loop("GPT-3.5", "gpt", data, df_peptides, gpt_infer, gpt_qa_func, prompt_gen_fn=build_prompt_gen_llama)
 
         del model_qa, tokenizer_qa, base_qa
         aggressive_cleanup()
