@@ -1,4 +1,4 @@
-# PepInstruction (data release)
+# PepInstruction
 
 Instruction-style data for peptide and protein sequence tasks, released to support our paper. This repository includes JSON splits and evaluation scripts used in the experiments.
 
